@@ -1,0 +1,196 @@
+"""Non-blocking startup pipeline: CLI upgrades, MCP config, artifact cleanup.
+
+Runs once per process in a background executor so first paint is immediate;
+the layout banner renders :data:`statuses` while tasks are pending.
+"""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+
+from services.config.codex_config import ensure_codehelp_codex_mcp
+from services.config.opencode_config import (
+    find_opencode_config_dir,
+    get_opencode_config_file,
+)
+from services.runtime.app_bootstrap import (
+    auto_upgrade_codex,
+    auto_upgrade_opencode,
+    auto_upgrade_pi,
+)
+from services.runtime.workspace_cleanup import clean_workspace_artifacts
+from supervisor.protocols.protocol import resolve_protocol_path
+
+_statuses: list[dict] = []
+_lock = threading.Lock()
+_started = False
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def statuses() -> list[dict]:
+    with _lock:
+        return list(_statuses)
+
+
+def _record(task: str, state: str, detail: str = "") -> None:
+    with _lock:
+        _statuses.append({"task": task, "state": state, "detail": detail})
+
+
+def _run_task(task: str, fn) -> None:
+    _record(task, "running")
+    try:
+        detail = fn() or ""
+        _record(task, "done", str(detail)[:200])
+    except Exception as exc:  # noqa: BLE001 — startup must never crash the app
+        _record(task, "failed", str(exc)[:200])
+
+
+def _launch_from_env() -> str:
+    # Multi-workspace launcher: SUPERVISOR_LAUNCH_WORKSPACES="a;b;c" plus
+    # SUPERVISOR_LAUNCH_PLAN_ROUNDS (default 1; 0 = no plan phase) enqueue one
+    # run job per workspace inside this app process, mirroring the UI launch
+    # path.
+    # Multiple workspaces launch as ONE study batch (grouped board card,
+    # one-click batch cancel), matching the UI parallel-launch semantics.
+    import os
+    import time as time_mod
+    import uuid
+
+    from services.config.supervisor_config_builder import build_supervisor_config
+    from services.webui.jobs import get_job_manager, sync_max_parallel_jobs
+    from services.webui.state import app_state
+
+    raw = os.environ.get("SUPERVISOR_LAUNCH_WORKSPACES", "").strip()
+    if not raw:
+        return "no launch request"
+    rounds_raw = os.environ.get("SUPERVISOR_LAUNCH_PLAN_ROUNDS", "1").strip()
+    try:
+        rounds = int(rounds_raw)
+    except ValueError:
+        rounds = 1
+    sync_max_parallel_jobs()
+    manager = get_job_manager()
+    batch_id = f"study_{time_mod.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    launched: list[str] = []
+    index = 0
+    for part in raw.split(";"):
+        ws = Path(part.strip())
+        if not ws.exists():
+            launched.append(f"skip missing {ws}")
+            continue
+        index += 1
+        config = build_supervisor_config(
+            app_state.as_mapping(),
+            protocol_path=resolve_protocol_path(ws),
+            workspace=ws,
+            plan_mode_rounds=rounds,
+            enable_occam_razor=bool(app_state.get("enable_occam_razor", False)),
+            enable_supervisor_skills=bool(
+                app_state.get("enable_supervisor_skills", True),
+            ),
+        )
+        job_id = manager.enqueue_job(
+            "run",
+            config,
+            meta={
+                "batch_id": batch_id,
+                "replica_index": index,
+                "replica_count": len(raw.split(";")),
+            },
+        )
+        launched.append(f"{ws.name} -> {job_id}")
+    return "; ".join(launched)
+
+
+def _replay_job() -> str:
+    """Re-enqueue one stored job when SUPERVISOR_REPLAY_JOB=<job_id> is set.
+    Runs inside this app process so the worker thread and cancel path work;
+    a fresh job id is minted and the stored config is reused verbatim.
+    """
+    import os
+
+    from services.webui.jobs import get_job_manager
+
+    job_id = os.environ.get("SUPERVISOR_REPLAY_JOB", "").strip()
+    if not job_id:
+        return "no replay request"
+    manager = get_job_manager()
+    if not manager.store.get_job_state(job_id):
+        return f"replay job {job_id} not found in store"
+    config = manager.config_from_state(job_id)
+    if config is None:
+        return f"replay job {job_id} has invalid config"
+    new_id = manager.enqueue_job(
+        str(manager.store.get_job_state(job_id).get("type", "run")), config
+    )
+    return f"replayed {job_id} -> {new_id}"
+
+
+def launch_startup_tasks() -> None:
+    """Kick off all startup work in a daemon thread (idempotent)."""
+    global _started
+    if _started:
+        return
+    _started = True
+    # A dashboard-only start must not upgrade CLIs or delete workspace backups.
+    import os
+    if os.environ.get("SOP_SKIP_STARTUP_TASKS") == "1":
+        return
+
+    from services.webui.state import app_state
+
+    def _upgrade_opencode() -> str:
+        auto_upgrade_opencode(registry=app_state.get("npm_registry"))
+        return "opencode CLI"
+
+    def _upgrade_codex() -> str:
+        auto_upgrade_codex(registry=app_state.get("npm_registry"))
+        return "codex CLI"
+
+    def _upgrade_pi() -> str:
+        auto_upgrade_pi(registry=app_state.get("npm_registry"))
+        return "pi CLI"
+
+    def _install_mcp() -> str:
+        infos: list[str] = []
+        mcp_dir = find_opencode_config_dir()
+        if mcp_dir:
+            get_opencode_config_file(
+                mcp_dir,
+                PROJECT_ROOT,
+                on_info=infos.append,
+                on_warning=infos.append,
+            )
+        ensure_codehelp_codex_mcp(
+            PROJECT_ROOT,
+            on_info=infos.append,
+            on_warning=infos.append,
+        )
+        return "; ".join(infos)[-200:]
+
+    def _clean_artifacts() -> str:
+        workspace = app_state.get("workspace") or ""
+        if workspace:
+            clean_workspace_artifacts(Path(workspace))
+            return f"cleaned {workspace}"
+        return "no workspace configured"
+
+    def _pipeline() -> None:
+        if app_state.get("engine") == "opencode":
+            _run_task("upgrade opencode", _upgrade_opencode)
+        if app_state.get("engine") == "pi":
+            _run_task("upgrade pi", _upgrade_pi)
+        _run_task("upgrade codex", _upgrade_codex)
+        _run_task("install MCP config", _install_mcp)
+        _run_task("clean workspace artifacts", _clean_artifacts)
+        # No abandoned-marking here: the UI process does not own job
+        # lifecycle any more - the worker daemon marks orphans at ITS start,
+        # so restarting the UI never touches running jobs.
+        _run_task("replay job from env", _replay_job)
+        _run_task("launch workspaces from env", _launch_from_env)
+
+    thread = threading.Thread(target=_pipeline, name="webui-startup", daemon=True)
+    thread.start()

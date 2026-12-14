@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opencode-supervisor"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.30.0",
+    # openai 3.x builds its client on httpx2. Versions below 2.16 crash while
+    # parsing this machine's NO_PROXY (the bracketed IPv6 entry `[::1]` is
+    # read as port ":1]"), which made every client construction fail with
+    # InvalidURL before a single request was sent.
+    "httpx2>=2.16",
+    "nicegui>=2.0.0",
+    "tiktoken>=0.7.0",
+    "pytest>=8.0.0",
+    "rich>=14.3.0",
+    "psutil>=7.1.0",
+    "cryptography>=42.0.0",
+    "mcp>=1.0.0,<2",
+]
+
+[tool.setuptools]
+py-modules = ["app", "codex_compat_proxy"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["supervisor*", "services*", "mcp_server*"]
+
+[tool.setuptools.package-data]
+"supervisor.prompts" = ["*.md"]
+"supervisor" = ["skills/builtin/*.md"]
+"services.webui" = ["*.png", "*.jpg"]
